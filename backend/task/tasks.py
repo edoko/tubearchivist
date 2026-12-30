@@ -7,6 +7,7 @@ Functionality:
 """
 
 from time import monotonic
+from uuid import uuid4
 
 from appsettings.src.backup import ElasticBackup
 from appsettings.src.config import ReleaseVersion
@@ -27,6 +28,9 @@ from download.src.subscriptions import (
 )
 from download.src.thumbnails import ThumbValidator
 from download.src.yt_dlp_handler import VideoDownloader
+from kombu.exceptions import OperationalError
+from redis.exceptions import RedisError
+from requests.exceptions import RequestException
 from task.src.channel_scan import ChannelScanLock
 from task.src.notify import Notifications
 from task.src.task_config import TASK_CONFIG
@@ -103,6 +107,12 @@ class BaseTask(Task):
 class ChannelRescanTask(BaseTask):
     """Refresh the reservation during long, non-flat channel scans."""
 
+    def _build_message(self, level="info"):
+        message, key = super()._build_message(level)
+        if self.request.args:
+            message["title"] = f"Rescan Channel {self.request.args[0]}"
+        return message, key
+
     def is_stopped(self):
         if monotonic() >= self.request.renew_at:
             self.request.scan_lock.renew(self.request.id)
@@ -131,6 +141,24 @@ def rescan_channel(self, channel_id: str) -> str:
         return f"Channel rescan complete. Added {added} video(s)."
     finally:
         lock.release(task_id)
+
+
+def schedule_channel_rescan(channel_id: str, *, parent=None) -> str | None:
+    """Share the same validation and reservation for both scan entry points."""
+    ChannelSubscription().channel_queries(channel_id)
+    if parent and parent.is_stopped():
+        return None
+    task_id = str(uuid4())
+    lock = ChannelScanLock(channel_id)
+    existing = lock.reserve(task_id)
+    if existing:
+        return existing
+    try:
+        rescan_channel.apply_async(args=[channel_id], task_id=task_id)
+    except Exception:
+        lock.release(task_id)
+        raise
+    return task_id
 
 
 @shared_task(name="update_subscribed", bind=True, base=BaseTask)
@@ -345,6 +373,57 @@ def re_sync_metadata(self):
 
     manager.init(self)
     MetadataEmbed(task=self).embed()
+
+
+class SubscribeAndRescanTask(BaseTask):
+    """Keep subscription outcomes visible independently of scan results."""
+
+    def on_success(self, retval, task_id, args, kwargs):
+        level = "error" if self.request.errors else "info"
+        message, key = self._build_message(level=level)
+        message.update({"messages": [retval, *self.request.errors]})
+        RedisArchivist().set_message(
+            key, message, expire=20 if self.request.errors else 5
+        )
+
+
+@shared_task(
+    bind=True, name="subscribe_and_rescan", base=SubscribeAndRescanTask
+)
+def subscribe_and_rescan(self, url_str: str) -> str:
+    """Only successfully saved new subscriptions can create scan tasks."""
+    TaskManager().init(self)
+    self.request.errors = []
+    handler = SubscriptionHandler(url_str, task=self)
+    added, failed = handler.subscribe_new_channels()
+    if self.is_stopped():
+        return "Subscription stopped. No rescans scheduled."
+    if failed:
+        message = "Subscription failed for input(s) " + ", ".join(
+            map(str, failed)
+        )
+        if not added and len(failed) == len(url_str.split()):
+            raise ValueError(message)
+        self.request.errors.append(message)
+
+    scheduled = 0
+    for channel_id in added:
+        try:
+            if not schedule_channel_rescan(channel_id, parent=self):
+                return f"Stopped. Rescans already scheduled: {scheduled}."
+            scheduled += 1
+        except (
+            ValueError,
+            RequestException,
+            RedisError,
+            OperationalError,
+        ) as err:
+            print(f"{channel_id}: failed to schedule rescan: {err}")
+            self.request.errors.append(
+                f"Subscribed to {channel_id}, but rescan could not start. "
+                "Retry from the channel page."
+            )
+    return f"New subscriptions: {len(added)}. Rescans scheduled: {scheduled}."
 
 
 @shared_task(bind=True, name="subscribe_to", base=BaseTask)

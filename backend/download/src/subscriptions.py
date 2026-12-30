@@ -11,11 +11,16 @@ from channel.src.index import YoutubeChannel
 from channel.src.remote_query import VideoQueryBuilder
 from common.src.es_connect import ElasticWrap
 from common.src.helper import get_channels, get_playlists
+from common.src.ta_redis import RedisArchivist
 from common.src.urlparser import ParsedURLType, Parser
 from download.src.queue import PendingList
 from playlist.src.index import YoutubePlaylist
+from redis.exceptions import RedisError
+from requests.exceptions import RequestException
 from video.src.constants import VideoTypeEnum
 from video.src.index import YoutubeVideo
+
+CHANNEL_ID = re.compile(r"UC[\w-]{22}", re.ASCII)
 
 
 class ChannelScanError(ValueError):
@@ -63,7 +68,7 @@ class ChannelSubscription:
 
     def channel_queries(self, channel_id: str):
         """Resolve one subscribed document without parsing URLs remotely."""
-        if not re.fullmatch(r"UC[\w-]{22}", channel_id, re.ASCII):
+        if not CHANNEL_ID.fullmatch(channel_id):
             raise ChannelScanError("Invalid channel ID.")
 
         response, status = ElasticWrap(f"ta_channel/_doc/{channel_id}").get()
@@ -222,23 +227,89 @@ class SubscriptionHandler:
             playlist.change_subscribe(new_subscribe_state=True)
             return
 
-        if item["type"] == "video":
-            # extract channel id from video
-            video = YoutubeVideo(item["url"])
-            video.get_from_youtube()
-            video.process_youtube_meta()
-            channel_id = video.channel_id
-        elif item["type"] == "channel":
-            channel_id = item["url"]
-        else:
-            raise ValueError("failed to subscribe to: " + item["url"])
-
+        channel_id = self._channel_id(item)
         if expected_type and expected_type != "channel":
             raise TypeError(
                 f"expected {expected_type} url but got {item.get('type')}"
             )
 
         self._subscribe(channel_id)
+
+    @staticmethod
+    def _channel_id(item):
+        """Resolve video URLs with the same validation as regular imports."""
+        if item["type"] == "video":
+            # extract channel id from video
+            video = YoutubeVideo(item["url"])
+            video.get_from_youtube()
+            video.process_youtube_meta()
+            return video.channel_id
+        if item["type"] == "channel":
+            return item["url"]
+        raise ValueError("Expected a channel or video URL.")
+
+    def subscribe_new_channels(self) -> tuple[list[str], list[int]]:
+        """Collect completed transitions. A stopped batch schedules nothing."""
+        urls = self.url_str.split()
+        seen = set()
+        added = []
+        failed = []
+        for number, url in enumerate(urls, 1):
+            if self.task.is_stopped():
+                break
+            self.task.send_progress(
+                [f"Subscribing to channel {number}/{len(urls)}"],
+                progress=number / len(urls),
+            )
+            try:
+                (item,) = Parser(url).parse()
+                channel_id = self._channel_id(item)
+                if not CHANNEL_ID.fullmatch(channel_id):
+                    raise ValueError("Invalid channel ID.")
+                if channel_id in seen:
+                    continue
+                seen.add(channel_id)
+                if self._subscribe_new(channel_id):
+                    added.append(channel_id)
+            except (
+                ValueError,
+                TypeError,
+                LookupError,
+                ConnectionError,
+                RequestException,
+                RedisError,
+            ) as err:
+                print(f"Subscription {number} failed: {err}")
+                failed.append(number)
+        return added, failed
+
+    def _subscribe_new(self, channel_id: str) -> bool:
+        """Serialize concurrent opt-in requests for the same channel."""
+        redis = RedisArchivist()
+        key = f"{redis.NAME_SPACE}subscribe_channel:{channel_id}"
+        with redis.conn.lock(key, timeout=600, blocking_timeout=30):
+            channel = YoutubeChannel(channel_id)
+            doc, status = ElasticWrap(channel.es_path).get(print_error=False)
+            if status == 200:
+                channel.json_data = doc["_source"]
+            elif status == 404:
+                channel.build_json()
+                if (
+                    channel.youtube_meta
+                    and channel.youtube_meta.get("id") != channel_id
+                ):
+                    raise ValueError("Unexpected channel redirect.")
+            else:
+                raise ValueError("Could not verify prior subscription.")
+            if channel.json_data["channel_id"] != channel_id:
+                raise ValueError("Unexpected channel ID.")
+            if (
+                channel.json_data["channel_subscribed"]
+                or self.task.is_stopped()
+            ):
+                return False
+            channel.change_subscribe(new_subscribe_state=True, strict=True)
+            return True
 
     def _subscribe(self, channel_id):
         """subscribe to channel"""

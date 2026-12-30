@@ -127,5 +127,10 @@ TASK_CONFIG: dict[str, TaskItemConfig] = {
     "resync_metadata": RESYNC_METADATA,
     "index_playlists": INDEX_PLAYLISTS,
     "subscribe_to": SUBSCRIBE_TO,
+    "subscribe_and_rescan": {
+        **SUBSCRIBE_TO,
+        "title": "Subscribe and rescan channels",
+        "api_stop": True,
+    },
     "version_check": VERSION_CHECK,
 }

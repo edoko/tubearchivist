@@ -156,7 +156,7 @@ class YoutubeChannel(YouTubeItem):
         )
         ThumbManager(self.youtube_id, item_type="channel").download(urls)
 
-    def sync_to_videos(self):
+    def sync_to_videos(self, *, strict=False):
         """sync new channel_dict to all videos of channel"""
         data = {
             "query": {
@@ -170,18 +170,24 @@ class YoutubeChannel(YouTubeItem):
         }
         update_path = "ta_video/_update_by_query"
         response, status_code = ElasticWrap(update_path).post(data)
+        if strict and (
+            status_code not in [200, 201]
+            or response.get("failures")
+            or response.get("timed_out")
+        ):
+            raise ValueError("Failed to sync channel subscription to videos.")
         if status_code not in [200, 201]:
             print(f"sync to videos failed with status code {status_code}")
             print(response)
 
-    def change_subscribe(self, new_subscribe_state: bool):
+    def change_subscribe(self, new_subscribe_state: bool, *, strict=False):
         """change subscribe status"""
         if not self.json_data:
             self.build_json()
 
         self.json_data["channel_subscribed"] = new_subscribe_state
         self.upload_to_es()
-        self.sync_to_videos()
+        self.sync_to_videos(strict=strict)
         return self.json_data
 
     def delete_channel(self):

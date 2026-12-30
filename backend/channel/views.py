@@ -1,7 +1,5 @@
 """all channel API views"""
 
-from uuid import uuid4
-
 from channel.serializers import (
     ChannelAggSerializer,
     ChannelListQuerySerializer,
@@ -19,7 +17,7 @@ from common.serializers import (
 )
 from common.src.urlparser import Parser
 from common.views_base import AdminWriteOnly, ApiBaseView
-from download.src.subscriptions import ChannelScanError, ChannelSubscription
+from download.src.subscriptions import ChannelScanError
 from drf_spectacular.utils import (
     OpenApiParameter,
     OpenApiResponse,
@@ -29,8 +27,12 @@ from kombu.exceptions import OperationalError
 from redis.exceptions import RedisError
 from requests.exceptions import RequestException
 from rest_framework.response import Response
-from task.src.channel_scan import ChannelScanLock
-from task.tasks import index_channel_playlists, rescan_channel, subscribe_to
+from task.tasks import (
+    index_channel_playlists,
+    schedule_channel_rescan,
+    subscribe_and_rescan,
+    subscribe_to,
+)
 
 
 class ChannelRescanView(ApiBaseView):
@@ -51,8 +53,7 @@ class ChannelRescanView(ApiBaseView):
     def post(self, request, channel_id):
         """Queue one scan. A repeated request joins the current task."""
         try:
-            ChannelSubscription().channel_queries(channel_id)
-            task_id = self._schedule(channel_id)
+            task_id = schedule_channel_rescan(channel_id)
         except ChannelScanError as err:
             return Response({"error": str(err)}, status=err.status)
         except (RequestException, RedisError, OperationalError, ValueError):
@@ -62,20 +63,6 @@ class ChannelRescanView(ApiBaseView):
 
         serializer = AsyncTaskResponseSerializer({"task_id": task_id})
         return Response(serializer.data, status=202)
-
-    @staticmethod
-    def _schedule(channel_id):
-        task_id = str(uuid4())
-        lock = ChannelScanLock(channel_id)
-        existing = lock.reserve(task_id)
-        if existing:
-            return existing
-        try:
-            rescan_channel.apply_async(args=[channel_id], task_id=task_id)
-        except Exception:
-            lock.release(task_id)
-            raise
-        return task_id
 
 
 class ChannelApiListView(ApiBaseView):
@@ -121,6 +108,14 @@ class ChannelApiListView(ApiBaseView):
     def post(self, request):
         """subscribe/unsubscribe to list of channels"""
         data = request.data
+        if not isinstance(data, dict):
+            return Response({"error": "Expected channel data."}, status=400)
+        rescan = data.get("rescan_after_subscribe", False)
+        if not isinstance(rescan, bool):
+            return Response(
+                {"error": "rescan_after_subscribe must be a boolean."},
+                status=400,
+            )
         try:
             to_add = data["data"]
         except KeyError:
@@ -128,19 +123,47 @@ class ChannelApiListView(ApiBaseView):
             print(message)
             return Response({"message": message}, status=400)
 
-        pending = []
-        for channel_item in to_add:
-            channel_id = channel_item["channel_id"]
-            if channel_item["channel_subscribed"]:
-                pending.append(channel_id)
-            else:
-                self._unsubscribe(channel_id)
+        if rescan and not self._valid_targets(to_add):
+            return Response({"error": "Invalid channel data."}, status=400)
 
+        pending = self._pending_subscriptions(to_add)
         if pending:
             url_str = " ".join(pending)
+            if rescan:
+                try:
+                    task = subscribe_and_rescan.delay(url_str)
+                except (RedisError, OperationalError):
+                    return Response(
+                        {"error": "Could not start subscription."}, status=503
+                    )
+                return Response({"task_id": task.id}, status=202)
             subscribe_to.delay(url_str, expected_type="channel")
 
         return Response(data)
+
+    def _pending_subscriptions(self, items):
+        """Apply removals synchronously and return only requested additions."""
+        pending = []
+        for item in items:
+            channel_id = item["channel_id"]
+            if item["channel_subscribed"]:
+                pending.append(channel_id)
+            else:
+                self._unsubscribe(channel_id)
+        return pending
+
+    @staticmethod
+    def _valid_targets(items):
+        """Validate the entire batch before making subscription changes."""
+        if not isinstance(items, list) or not items:
+            return False
+        return all(
+            isinstance(item, dict)
+            and isinstance(item.get("channel_id"), str)
+            and item["channel_id"].strip()
+            and isinstance(item.get("channel_subscribed"), bool)
+            for item in items
+        )
 
     @staticmethod
     def _unsubscribe(channel_id: str):
