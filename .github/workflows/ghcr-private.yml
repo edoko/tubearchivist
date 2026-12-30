@@ -1,0 +1,85 @@
+name: Private GHCR v0.6.1-custom.1
+on:
+  push:
+    branches: [release/v0.6.1-custom.1]
+    tags: [v0.6.1-custom.1]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency: edoko-tubearchivist-custom-1
+
+jobs:
+  publish:
+    if: github.repository == 'edoko/tubearchivist'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/edoko/tubearchivist:v0.6.1-custom.1
+      PACKAGE_URL: https://api.github.com/users/edoko/packages/container/tubearchivist
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the pinned amd64 runtime with the fork's application
+        shell: bash
+        run: |
+          git archive HEAD | docker buildx build --load --platform linux/amd64 \
+            -f docker_assets/Dockerfile.custom -t "$IMAGE" \
+            --label "org.opencontainers.image.source=https://github.com/edoko/tubearchivist" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=v0.6.1-custom.1" \
+            --label "org.opencontainers.image.description=Unofficial personal fork with per-channel rescans" -
+          docker run --rm --network none --entrypoint sh "$IMAGE" -ec '
+            test -s /app/LICENSE
+            grep -q "Rescan Channel" /app/static/assets/*.js
+            grep -q "Rescan this channel after subscribing" /app/static/assets/*.js
+            python -m compileall -q /app'
+      - name: Require a new or private package, publish once and verify
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          metadata() {
+            curl -sS --max-time 20 -o package.json -w '%{http_code}' \
+              -H "Authorization: Bearer $TOKEN" "$PACKAGE_URL"
+          }
+          private_package() {
+            jq -e '.visibility == "private" and .name == "tubearchivist" and .owner.login == "edoko"' package.json >/dev/null
+          }
+          no_public_access() {
+            local status
+            status=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' \
+              'https://ghcr.io/token?service=ghcr.io&scope=repository%3Aedoko%2Ftubearchivist%3Apull')
+            [[ "$status" == 403 ]]
+          }
+          no_public_access
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+            echo 'Existing tag. Refusing to replace it.' >&2
+            exit 1
+          fi
+          case "$(metadata)" in
+            200)
+              private_package
+              docker manifest inspect "$IMAGE" >manifest.log 2>&1 && exit 1
+              grep -Eqi 'manifest unknown|no such manifest' manifest.log ;;
+            404)
+              # First publication of a GHCR container is private by default.
+              test "$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' "$PACKAGE_URL")" = 404 ;;
+            *) echo 'Cannot check package visibility' >&2; exit 1 ;;
+          esac
+          docker push "$IMAGE" | tee push.log
+          for _ in {1..10}; do
+            if [[ "$(metadata)" == 200 ]]; then break; fi
+            sleep 3
+          done
+          private_package
+          no_public_access
+          digest=$(awk '/digest: sha256:/ {print $3}' push.log)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker pull "${IMAGE%:*}@$digest"
+          test "$(docker image inspect -f '{{.Id}}' "${IMAGE%:*}@$digest")" = "$(docker image inspect -f '{{.Id}}' "$IMAGE")"
+          echo "Private $IMAGE — $digest — $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
