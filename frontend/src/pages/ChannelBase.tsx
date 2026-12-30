@@ -2,7 +2,7 @@ import { Link, Outlet, useOutletContext, useParams } from 'react-router-dom';
 import Routes from '../configuration/routes/RouteList';
 import { OutletContextType } from './Base';
 import Notifications from '../components/Notifications';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import ChannelBanner from '../components/ChannelBanner';
 import loadChannelNav, { ChannelNavResponseType } from '../api/loader/loadChannelNav';
 import loadChannelById, { ChannelResponseType } from '../api/loader/loadChannelById';
@@ -22,6 +22,11 @@ const ChannelBase = () => {
   const [channelResponse, setChannelResponse] = useState<ApiResponseType<ChannelResponseType>>();
   const [channelNav, setChannelNav] = useState<ApiResponseType<ChannelNavResponseType>>();
   const [startNotification, setStartNotification] = useState(false);
+  const [navRevision, setNavRevision] = useState(0);
+  const refreshChannelNav = useCallback(() => setNavRevision(value => value + 1), []);
+  const onNotificationsIdle = useCallback((done: boolean) => {
+    if (done) setStartNotification(false);
+  }, []);
 
   const { data: channelResponseData, error: channelResponseError } = channelResponse ?? {};
   const { data: channelNavData } = channelNav ?? {};
@@ -33,11 +38,18 @@ const ChannelBase = () => {
     (async () => {
       const channelResponse = await loadChannelById(channelId);
       setChannelResponse(channelResponse);
-
-      const channelNavResponse = await loadChannelNav(channelId);
-      setChannelNav(channelNavResponse);
     })();
   }, [channelId]);
+
+  useEffect(() => {
+    let active = true;
+    loadChannelNav(channelId).then(response => {
+      if (active) setChannelNav(response);
+    });
+    return () => {
+      active = false;
+    };
+  }, [channelId, navRevision]);
 
   const errorMessage = channelResponseError?.error;
 
@@ -95,7 +107,7 @@ const ChannelBase = () => {
           pageName="channel"
           includeReindex={true}
           update={startNotification}
-          setShouldRefresh={() => setStartNotification(false)}
+          setShouldRefresh={onNotificationsIdle}
         />
       </div>
 
@@ -105,6 +117,7 @@ const ChannelBase = () => {
           setCurrentPage,
           startNotification,
           setStartNotification,
+          refreshChannelNav,
         }}
       />
     </>

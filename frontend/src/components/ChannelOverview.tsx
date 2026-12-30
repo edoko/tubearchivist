@@ -1,4 +1,5 @@
-import { Link } from 'react-router-dom';
+import { Link, useOutletContext } from 'react-router-dom';
+import ChannelRescan from './ChannelRescan';
 import Routes from '../configuration/routes/RouteList';
 import updateChannelSubscription from '../api/actions/updateChannelSubscription';
 import FormattedNumber from './FormattedNumber';
@@ -24,6 +25,10 @@ const ChannelOverview = ({
   setRefresh,
 }: ChannelOverviewProps) => {
   const isAdmin = useIsAdmin();
+  const context = useOutletContext<{
+    refreshChannelNav?: () => void;
+    setStartNotification: (status: boolean) => void;
+  }>();
 
   return (
     <>
@@ -62,6 +67,14 @@ const ChannelOverview = ({
                     await updateChannelSubscription(channelId, true);
                     setRefresh(true);
                   }}
+                />
+              )}
+              {channelSubscribed && context?.refreshChannelNav && (
+                <ChannelRescan
+                  key={channelId}
+                  channelId={channelId}
+                  refreshNav={context.refreshChannelNav}
+                  setStartNotification={context.setStartNotification}
                 />
               )}
             </>
