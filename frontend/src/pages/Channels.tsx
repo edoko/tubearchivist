@@ -4,7 +4,7 @@ import iconGridView from '/img/icon-gridview.svg';
 import iconListView from '/img/icon-listview.svg';
 import iconAdd from '/img/icon-add.svg';
 import iconFilter from '/img/icon-filter.svg';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Pagination from '../components/Pagination';
 import { OutletContextType } from './Base';
 import ChannelList from '../components/ChannelList';
@@ -55,6 +55,10 @@ const Channels = () => {
   const [showFilterItems, setShowFilterItems] = useState(false);
   const [showNotification, setShowNotification] = useState(false);
   const [channelsToSubscribeTo, setChannelsToSubscribeTo] = useState('');
+  const [rescanAfterSubscribe, setRescanAfterSubscribe] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [subscribeError, setSubscribeError] = useState('');
+  const [subscriptionTask, setSubscriptionTask] = useState<string>();
 
   const { data: channelListResponseData } = channelListResponse ?? {};
 
@@ -75,10 +79,20 @@ const Channels = () => {
       const channelListResponse = await loadChannelList(currentPage, userConfig.show_subed_only);
 
       setChannelListResponse(channelListResponse);
-      setShowNotification(false);
       setRefresh(false);
     })();
   }, [refresh, userConfig.show_subed_only, currentPage, pagination?.current_page]);
+
+  const onNotifications = useCallback(
+    (done: boolean) => {
+      if (done) {
+        setShowNotification(false);
+        setSubscriptionTask(undefined);
+      }
+      if (!done || subscriptionTask) setRefresh(true);
+    },
+    [subscriptionTask],
+  );
 
   return (
     <>
@@ -104,9 +118,11 @@ const Channels = () => {
               {showAddForm && (
                 <div className="show-form">
                   <div>
-                    <label>Subscribe to channels:</label>
+                    <label htmlFor="channel-input">Subscribe to channels:</label>
 
                     <textarea
+                      id="channel-input"
+                      disabled={submitting}
                       value={channelsToSubscribeTo}
                       onChange={e => {
                         setChannelsToSubscribeTo(e.currentTarget.value);
@@ -116,15 +132,50 @@ const Channels = () => {
                     />
                   </div>
 
+                  <label>
+                    <input
+                      type="checkbox"
+                      disabled={submitting}
+                      checked={rescanAfterSubscribe}
+                      onChange={event => setRescanAfterSubscribe(event.currentTarget.checked)}
+                    />
+                    Rescan this channel after subscribing
+                  </label>
+                  {rescanAfterSubscribe && (
+                    <p>
+                      New videos from each new subscription will be queued without starting
+                      downloads.
+                    </p>
+                  )}
+                  {subscribeError && <p role="alert">{subscribeError}</p>}
                   <Button
                     label="Subscribe"
                     type="submit"
+                    disabled={submitting || !channelsToSubscribeTo.trim()}
                     onClick={async () => {
-                      if (channelsToSubscribeTo.trim()) {
-                        await updateBulkChannelSubscriptions(channelsToSubscribeTo, true);
-
+                      setSubmitting(true);
+                      setSubscribeError('');
+                      try {
+                        const { data, status, error } = await updateBulkChannelSubscriptions(
+                          channelsToSubscribeTo,
+                          true,
+                          rescanAfterSubscribe,
+                        );
+                        if (error || status >= 400 || (rescanAfterSubscribe && !data?.task_id)) {
+                          setSubscribeError(error?.error || 'Could not start subscription.');
+                          return;
+                        }
+                        setSubscriptionTask(data?.task_id);
                         setShowNotification(true);
+                        setChannelsToSubscribeTo('');
+                        setRescanAfterSubscribe(false);
                         setShowAddForm(false);
+                      } catch (error) {
+                        setSubscribeError(
+                          (error as Error).message || 'Could not start subscription.',
+                        );
+                      } finally {
+                        setSubmitting(false);
                       }
                     }}
                   />
@@ -137,11 +188,8 @@ const Channels = () => {
         <Notifications
           pageName="all"
           update={showNotification}
-          setShouldRefresh={isDone => {
-            if (!isDone) {
-              setRefresh(true);
-            }
-          }}
+          waitForTask={subscriptionTask}
+          setShouldRefresh={onNotifications}
         />
 
         <div className="view-controls">

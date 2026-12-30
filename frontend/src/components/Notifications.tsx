@@ -11,6 +11,7 @@ type NotificationsProps = {
   pageName: NotificationPages;
   includeReindex?: boolean;
   update?: boolean;
+  waitForTask?: string;
   setShouldRefresh?: (isDone: boolean) => void;
 };
 
@@ -18,6 +19,7 @@ const Notifications = ({
   pageName,
   includeReindex = false,
   update,
+  waitForTask,
   setShouldRefresh,
 }: NotificationsProps) => {
   const [notificationResponse, setNotificationResponse] =
@@ -26,12 +28,21 @@ const Notifications = ({
   const { data: notificationResponseData } = notificationResponse ?? {};
 
   useEffect(() => {
+    // A newly queued task can take time to reach a worker.
+    let disposed = false;
+    let waiting = !!waitForTask;
+    const deadline = Date.now() + 30000;
     const intervalId = setInterval(async () => {
       const notifications = await loadNotifications(pageName, includeReindex);
+      if (disposed) return;
       const { data: notificationsData } = notifications ?? {};
 
+      if (waiting && notificationsData?.some(item => item.id === waitForTask)) {
+        waiting = false;
+      }
       if (notificationsData?.length === 0) {
         setNotificationResponse(notifications);
+        if (waiting && Date.now() < deadline) return;
         clearInterval(intervalId);
         setShouldRefresh?.(true);
         return;
@@ -43,9 +54,10 @@ const Notifications = ({
     }, 1000);
 
     return () => {
+      disposed = true;
       clearInterval(intervalId);
     };
-  }, [pageName, update, setShouldRefresh, includeReindex]);
+  }, [pageName, update, waitForTask, setShouldRefresh, includeReindex]);
 
   if (notificationResponseData?.length === 0) {
     return [];
