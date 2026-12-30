@@ -6,6 +6,8 @@ Functionality:
 - handle task locking
 """
 
+from time import monotonic
+
 from appsettings.src.backup import ElasticBackup
 from appsettings.src.config import ReleaseVersion
 from appsettings.src.filesystem import Scanner
@@ -18,9 +20,14 @@ from channel.src.index import YoutubeChannel
 from common.src.ta_redis import RedisArchivist
 from common.src.urlparser import ParsedURLType, Parser
 from download.src.queue import PendingList
-from download.src.subscriptions import SubscriptionHandler, SubscriptionScanner
+from download.src.subscriptions import (
+    ChannelSubscription,
+    SubscriptionHandler,
+    SubscriptionScanner,
+)
 from download.src.thumbnails import ThumbValidator
 from download.src.yt_dlp_handler import VideoDownloader
+from task.src.channel_scan import ChannelScanLock
 from task.src.notify import Notifications
 from task.src.task_config import TASK_CONFIG
 from task.src.task_manager import TaskManager
@@ -91,6 +98,39 @@ class BaseTask(Task):
     def is_stopped(self):
         """check if task is stopped"""
         return TaskManager().is_stopped(self.request.id)
+
+
+class ChannelRescanTask(BaseTask):
+    """Refresh the reservation during long, non-flat channel scans."""
+
+    def is_stopped(self):
+        if monotonic() >= self.request.renew_at:
+            self.request.scan_lock.renew(self.request.id)
+            self.request.renew_at = monotonic() + ChannelScanLock.TIMEOUT / 2
+        return super().is_stopped()
+
+    def on_success(self, retval, task_id, args, kwargs):
+        message, key = self._build_message()
+        message.update({"messages": [retval]})
+        RedisArchivist().set_message(key, message, expire=5)
+
+
+@shared_task(name="rescan_channel", bind=True, base=ChannelRescanTask)
+def rescan_channel(self, channel_id: str) -> str:
+    """Run the queue-only scan using the current subscription settings."""
+    lock = ChannelScanLock(channel_id)
+    task_id = self.request.id
+    try:
+        lock.renew(task_id)
+        self.request.scan_lock = lock
+        self.request.renew_at = monotonic() + ChannelScanLock.TIMEOUT / 2
+        TaskManager().init(self)
+        added = ChannelSubscription(task=self).scan_channel(channel_id)
+        if self.is_stopped():
+            return f"Channel rescan stopped. Added {added} video(s)."
+        return f"Channel rescan complete. Added {added} video(s)."
+    finally:
+        lock.release(task_id)
 
 
 @shared_task(name="update_subscribed", bind=True, base=BaseTask)

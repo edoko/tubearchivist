@@ -6,6 +6,7 @@ Functionality:
 
 import json
 from datetime import datetime
+from itertools import batched
 from zoneinfo import ZoneInfo
 
 from appsettings.src.config import AppConfig
@@ -113,6 +114,9 @@ class PendingList(PendingIndex):
         auto_start=False,
         flat=False,
         force=False,
+        *,
+        channel: dict | None = None,
+        create_only: bool = False,
     ):
         super().__init__()
         self.config = AppConfig().config
@@ -121,17 +125,31 @@ class PendingList(PendingIndex):
         self.auto_start = auto_start
         self.flat = flat
         self.force = force
+        self.channel = channel
+        self.create_only = create_only
         self.to_skip = False
         self.missing_videos: list[dict] = []
         self.added = 0
 
     def parse_url_list(self, status="pending") -> int:
         """extract youtube ids from list"""
-        self.get_download()
-        self.get_indexed()
-        self.get_channels()
+        if self.channel is None:
+            self.get_download()
+            self.get_indexed()
+            self.get_channels()
+        else:
+            self.all_channels = [self.channel["channel_id"]]
+            self.to_skip = set()
         total = len(self.youtube_ids)
         for idx, entry in enumerate(self.youtube_ids, start=1):
+            if self.channel is not None:
+                if (
+                    entry["type"] != "channel"
+                    or entry["url"] not in self.all_channels
+                ):
+                    raise ValueError("Unexpected channel scan target.")
+                if self.task and self.task.is_stopped():
+                    break
             if self.task:
                 self.task.send_progress(
                     message_lines=[f"Extracting URL {idx}/{total}"],
@@ -140,6 +158,12 @@ class PendingList(PendingIndex):
 
             self._process_entry(entry, idx, total)
 
+            if (
+                self.channel is not None
+                and self.task
+                and self.task.is_stopped()
+            ):
+                break
             if self.missing_videos:
                 self.added += self.add_to_pending(status)
                 self.missing_videos = []
@@ -194,6 +218,22 @@ class PendingList(PendingIndex):
 
         return to_add
 
+    def _skip_existing(self, videos: list[dict]) -> None:
+        """Check only this tab's candidates, including unrefreshed writes."""
+        ids = list({video["id"] for video in videos})
+        for index in ("ta_download", "ta_video"):
+            path = f"{index}/_mget?_source=false"
+            for batch in batched(ids, 500):
+                response, code = ElasticWrap(path).post({"ids": batch})
+                docs = response.get("docs", [])
+                if code != 200 or len(docs) != len(batch):
+                    raise ValueError("Failed to check existing videos.")
+                for doc in docs:
+                    if "found" not in doc:
+                        raise ValueError("Failed to check existing video.")
+                    if doc["found"]:
+                        self.to_skip.add(doc["_id"])
+
     def _parse_channel(self, entry) -> None:
         """parse channel"""
         url = entry["url"]
@@ -208,32 +248,38 @@ class PendingList(PendingIndex):
             config=self.config,
             limit=limit,
             query_filter=vid_type,
+            raise_on_error=self.channel is not None,
         )
         if not video_results:
             print(f"{url}: no videos to add from channel, skipping")
             return
 
-        channel_handler = YoutubeChannel(url)
-        channel_handler.build_json(upload=False)
-        if not channel_handler.json_data:
+        channel = self.channel
+        if channel is None:
+            channel_handler = YoutubeChannel(url)
+            channel_handler.build_json(upload=False)
+            channel = channel_handler.json_data
+        else:
+            self._skip_existing(video_results)
+        if not channel:
             print(f"{url}: channel metadata extraction failed, skipping")
             return
 
         total = len(video_results)
         for idx, video_data in enumerate(video_results, start=1):
-            to_add = self._parse_channel_video(
-                video_data, vid_type, channel_handler.json_data
-            )
+            to_add = self._parse_channel_video(video_data, vid_type, channel)
             if self.task and self.task.is_stopped():
                 break
 
             if not to_add:
                 continue
 
+            if self.channel is not None:
+                self.to_skip.add(to_add["youtube_id"])
             self.missing_videos.append(to_add)
             self._notify_add(
                 item_type="channel",
-                name=channel_handler.json_data["channel_name"],
+                name=channel["channel_name"],
                 idx=idx,
                 total=total,
             )
@@ -244,6 +290,13 @@ class PendingList(PendingIndex):
         """parse video of channel"""
         video_id = video_data["id"]
         if video_id in self.to_skip:
+            return None
+        owner = video_data.get("channel_id")
+        if (
+            self.channel is not None
+            and owner
+            and owner != channel_json["channel_id"]
+        ):
             return None
 
         # fallback
@@ -316,6 +369,8 @@ class PendingList(PendingIndex):
         video.get_from_youtube()
 
         if not video.youtube_meta:
+            if self.channel is not None:
+                raise ValueError(f"{url}: Video extraction failed.")
             print(f"{url}: video metadata extraction failed, skipping")
             if self.task:
                 self.task.send_progress(
@@ -329,6 +384,8 @@ class PendingList(PendingIndex):
 
         expected_keys = {"id", "title", "channel", "channel_id"}
         if not set(video.youtube_meta.keys()).issuperset(expected_keys):
+            if self.channel is not None:
+                raise ValueError(f"{url}: Incomplete video metadata.")
             print(f"{url}: video metadata extraction incomplete, skipping")
             if self.task:
                 self.task.send_progress(
@@ -359,6 +416,11 @@ class PendingList(PendingIndex):
         video_data: dict,
     ) -> dict | None:
         """parse entry"""
+        if (
+            self.channel is not None
+            and video_data["channel_id"] not in self.all_channels
+        ):
+            return None
         if video_data.get("id") != youtube_id:
             # skip premium videos with different id or redirects
             print(f"{youtube_id}: skipping redirect, id not matching")
@@ -383,6 +445,8 @@ class PendingList(PendingIndex):
         serializer = DownloadItemSerializer(data=to_add)
         is_valid = serializer.is_valid()
         if not is_valid:
+            if self.channel is not None:
+                raise ValueError(f"{youtube_id}: Invalid video metadata.")
             print(f"{youtube_id}: serializer failed: {serializer.errors}")
             self._notify_fail(403, youtube_id)
             return None
@@ -475,16 +539,20 @@ class PendingList(PendingIndex):
                 }
             )
             video_id = video_entry["youtube_id"]
-            action = {"index": {"_index": "ta_download", "_id": video_id}}
+            operation = "create" if self.create_only else "index"
+            action = {operation: {"_index": "ta_download", "_id": video_id}}
             bulk_list.append(json.dumps(action))
             bulk_list.append(json.dumps(video_entry))
 
         # add last newline
         bulk_list.append("\n")
         query_str = "\n".join(bulk_list)
-        response, status_code = ElasticWrap("_bulk").post(
-            query_str, ndjson=True
+        path = (
+            "_bulk?refresh=wait_for" if self.channel is not None else "_bulk"
         )
+        response, status_code = ElasticWrap(path).post(query_str, ndjson=True)
+        if self.create_only:
+            return self._count_created(response, status_code)
         if status_code not in [200, 201]:
             print(response)
             self._notify_fail(status_code)
@@ -501,6 +569,25 @@ class PendingList(PendingIndex):
             self._notify_done(total)
 
         return len(self.missing_videos)
+
+    def _count_created(self, response: dict, status_code: int) -> int:
+        """Concurrent scans can discover the same ID. Never replace it."""
+        results = [item["create"] for item in response.get("items", [])]
+        added = sum(item["status"] == 201 for item in results)
+        failed = [
+            item["_id"] for item in results if item["status"] not in (201, 409)
+        ]
+        if (
+            status_code != 200
+            or len(results) != len(self.missing_videos)
+            or failed
+        ):
+            self._notify_fail(status_code, ",".join(failed))
+            if self.channel is not None:
+                raise ValueError("Failed to queue some channel videos.")
+        else:
+            self._notify_done(added)
+        return added
 
     def _notify_add(
         self, item_type: str, name: str, idx: int, total: int

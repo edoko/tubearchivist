@@ -1,5 +1,7 @@
 """all channel API views"""
 
+from uuid import uuid4
+
 from channel.serializers import (
     ChannelAggSerializer,
     ChannelListQuerySerializer,
@@ -11,16 +13,69 @@ from channel.serializers import (
 )
 from channel.src.index import YoutubeChannel, channel_overwrites
 from channel.src.nav import ChannelNav
-from common.serializers import ErrorResponseSerializer
+from common.serializers import (
+    AsyncTaskResponseSerializer,
+    ErrorResponseSerializer,
+)
 from common.src.urlparser import Parser
 from common.views_base import AdminWriteOnly, ApiBaseView
+from download.src.subscriptions import ChannelScanError, ChannelSubscription
 from drf_spectacular.utils import (
     OpenApiParameter,
     OpenApiResponse,
     extend_schema,
 )
+from kombu.exceptions import OperationalError
+from redis.exceptions import RedisError
+from requests.exceptions import RequestException
 from rest_framework.response import Response
-from task.tasks import index_channel_playlists, subscribe_to
+from task.src.channel_scan import ChannelScanLock
+from task.tasks import index_channel_playlists, rescan_channel, subscribe_to
+
+
+class ChannelRescanView(ApiBaseView):
+    """POST /api/channel/<channel_id>/rescan/"""
+
+    permission_classes = [AdminWriteOnly]
+
+    @extend_schema(
+        request=None,
+        responses={
+            202: AsyncTaskResponseSerializer,
+            400: ErrorResponseSerializer,
+            404: ErrorResponseSerializer,
+            409: ErrorResponseSerializer,
+            503: ErrorResponseSerializer,
+        },
+    )
+    def post(self, request, channel_id):
+        """Queue one scan. A repeated request joins the current task."""
+        try:
+            ChannelSubscription().channel_queries(channel_id)
+            task_id = self._schedule(channel_id)
+        except ChannelScanError as err:
+            return Response({"error": str(err)}, status=err.status)
+        except (RequestException, RedisError, OperationalError, ValueError):
+            return Response(
+                {"error": "Channel rescan service unavailable."}, status=503
+            )
+
+        serializer = AsyncTaskResponseSerializer({"task_id": task_id})
+        return Response(serializer.data, status=202)
+
+    @staticmethod
+    def _schedule(channel_id):
+        task_id = str(uuid4())
+        lock = ChannelScanLock(channel_id)
+        existing = lock.reserve(task_id)
+        if existing:
+            return existing
+        try:
+            rescan_channel.apply_async(args=[channel_id], task_id=task_id)
+        except Exception:
+            lock.release(task_id)
+            raise
+        return task_id
 
 
 class ChannelApiListView(ApiBaseView):

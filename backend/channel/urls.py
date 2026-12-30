@@ -20,6 +20,11 @@ urlpatterns = [
         name="api-channel",
     ),
     path(
+        "<slug:channel_id>/rescan/",
+        views.ChannelRescanView.as_view(),
+        name="api-channel-rescan",
+    ),
+    path(
         "<slug:channel_id>/aggs/",
         views.ChannelAggsApiView.as_view(),
         name="api-channel-aggs",

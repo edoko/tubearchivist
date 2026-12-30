@@ -96,6 +96,7 @@ def get_last_channel_videos(
     config: AppConfigType,
     limit: None | bool | int = None,
     query_filter: VideoTypeEnum | list[VideoTypeEnum] | None = None,
+    raise_on_error: bool = False,
 ) -> list[dict]:
     """get a list of last videos from channel"""
 
@@ -127,7 +128,9 @@ def get_last_channel_videos(
             obs["playlist_items"] = f":{limit_amount}:1"
 
         url = f"https://www.youtube.com/channel/{channel_id}/{vid_type}"
-        channel_query, _ = YtWrap(obs, config).extract(url)
+        channel_query, error = YtWrap(obs, config).extract(url)
+        if raise_on_error and error:
+            raise ValueError(f"Failed to fetch channel {vid_type}.")
         if not channel_query:
             continue
 

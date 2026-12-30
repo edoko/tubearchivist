@@ -110,6 +110,12 @@ VERSION_CHECK: TaskItemConfig = {
 
 TASK_CONFIG: dict[str, TaskItemConfig] = {
     "update_subscribed": UPDATE_SUBSCRIBED,
+    "rescan_channel": {
+        "title": "Rescan Channel",
+        "group": "channel:rescan",
+        "api_start": False,
+        "api_stop": True,
+    },
     "download_pending": DOWNLOAD_PENDING,
     "extract_download": EXTRACT_DOWNLOAD,
     "check_reindex": CHECK_REINDEX,

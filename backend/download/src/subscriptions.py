@@ -4,15 +4,26 @@ Functionality:
 - handle playlist subscriptions
 """
 
+import re
+
 from appsettings.src.config import AppConfig
 from channel.src.index import YoutubeChannel
 from channel.src.remote_query import VideoQueryBuilder
+from common.src.es_connect import ElasticWrap
 from common.src.helper import get_channels, get_playlists
 from common.src.urlparser import ParsedURLType, Parser
 from download.src.queue import PendingList
 from playlist.src.index import YoutubePlaylist
 from video.src.constants import VideoTypeEnum
 from video.src.index import YoutubeVideo
+
+
+class ChannelScanError(ValueError):
+    """A channel cannot currently be scanned."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
 
 
 class ChannelSubscription:
@@ -41,6 +52,7 @@ class ChannelSubscription:
 
         pending_handler = PendingList(
             youtube_ids=all_channel_urls,
+            create_only=True,
             task=self.task,
             auto_start=self.config["subscriptions"].get("auto_start", False),
             flat=self.config["subscriptions"].get("extract_flat", False),
@@ -48,6 +60,45 @@ class ChannelSubscription:
         added = pending_handler.parse_url_list()
 
         return added
+
+    def channel_queries(self, channel_id: str):
+        """Resolve one subscribed document without parsing URLs remotely."""
+        if not re.fullmatch(r"UC[\w-]{22}", channel_id, re.ASCII):
+            raise ChannelScanError("Invalid channel ID.")
+
+        response, status = ElasticWrap(f"ta_channel/_doc/{channel_id}").get()
+        if status == 404:
+            raise ChannelScanError("Channel not found.", 404)
+        if status != 200:
+            raise ChannelScanError("Channel lookup failed.", 503)
+        channel = response["_source"]
+        if channel.get("channel_id") != channel_id:
+            raise ChannelScanError("Channel ID mismatch.")
+        if channel.get("channel_subscribed") is not True:
+            raise ChannelScanError("Channel is not subscribed.", 409)
+
+        tabs = channel.get("channel_tabs")
+        if not isinstance(tabs, list) or any(
+            tab not in VideoTypeEnum.values_known() for tab in tabs
+        ):
+            raise ChannelScanError("Invalid channel tabs. Reindex channel.")
+        queries = self._process_channel_urls([channel])
+        if not queries:
+            raise ChannelScanError("No enabled channel tabs to scan.")
+        return channel, queries
+
+    def scan_channel(self, channel_id: str) -> int:
+        """Recheck the subscription in the worker and only queue new items."""
+        channel, queries = self.channel_queries(channel_id)
+        return PendingList(
+            youtube_ids=queries,
+            task=self.task,
+            channel=channel,
+            create_only=True,
+            auto_start=False,
+            flat=self.config["subscriptions"].get("extract_flat", False),
+            force=False,
+        ).parse_url_list()
 
     def _process_channel_urls(self, all_channels: list[dict]):
         """process channels, build queries"""
@@ -107,6 +158,7 @@ class PlaylistSubscription:
 
         pending_handler = PendingList(
             youtube_ids=all_playlist_urls,
+            create_only=True,
             task=self.task,
             auto_start=self.config["subscriptions"].get("auto_start", False),
             flat=self.config["subscriptions"].get("extract_flat", False),
