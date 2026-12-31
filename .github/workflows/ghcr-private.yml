@@ -1,7 +1,6 @@
 name: Private GHCR v0.6.1-custom.1
 on:
   push:
-    branches: [release/v0.6.1-custom.1]
     tags: [v0.6.1-custom.1]
 
 permissions:
@@ -36,7 +35,7 @@ jobs:
             grep -q "Rescan Channel" /app/static/assets/*.js
             grep -q "Rescan this channel after subscribing" /app/static/assets/*.js
             python -m compileall -q /app'
-      - name: Require a new or private package, publish once and verify
+      - name: Require an existing private package, publish once and verify
         shell: bash
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -66,13 +65,13 @@ jobs:
             jq -e 'any(.errors[]?; .code == "DENIED")' anonymous.json >/dev/null \
               || fail "Expected GHCR to deny anonymous pulls"
           }
-          no_public_access
-          metadata
-          case "$status" in
-            200) private_package ;;
-            404) echo "Package not found. GHCR creates new containers as private." ;;
-            *) fail "Cannot determine package visibility (HTTP $status)" ;;
-          esac
+          require_private() {
+            metadata
+            [[ "$status" == 200 ]] || fail "Require an existing private package (HTTP $status). Refusing to create one."
+            private_package
+            no_public_access
+          }
+          require_private
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io >/dev/null || true' EXIT
           if docker manifest inspect "$IMAGE" >manifest.log 2>&1; then
@@ -80,12 +79,10 @@ jobs:
           fi
           if grep -Eqi 'manifest unknown|no such manifest|name unknown' manifest.log; then
             echo "Release tag not found"
-          elif [[ "$status" == 404 ]] && grep -Eqi 'denied|unauthorized|ghcr[.]io/token.*403 Forbidden' manifest.log; then
-            echo "No pull access to the unlisted package. Checking anonymous access again."
-            no_public_access
           else
             fail "Unexpected manifest lookup error (package HTTP $status). No push attempted."
           fi
+          require_private
           docker push "$IMAGE" | tee push.log
           digest=$(awk '/digest: sha256:/ {print $3}' push.log)
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "Push returned no digest. Check GHCR before retrying."
