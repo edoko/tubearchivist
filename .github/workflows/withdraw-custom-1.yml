@@ -1,0 +1,56 @@
+name: Withdraw exposed v0.6.1-custom.1
+on:
+  push:
+    branches: [release/v0.6.1-custom.1]
+    paths: [.github/workflows/withdraw-custom-1.yml]
+
+permissions:
+  packages: write
+
+concurrency: edoko-tubearchivist-custom-1
+jobs:
+  withdraw:
+    if: >-
+      github.repository == 'edoko/tubearchivist' &&
+      github.event.before == '2819538c0953b5a3ac0766b27abfaf1a57cd01fa' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Remove just the confirmed public version
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          package=https://api.github.com/users/edoko/packages/container/tubearchivist
+          digest=sha256:9a0510e556cbb278cb946588b36e77c466c20587ccee1a271d367be9a4688a29
+          tag=v0.6.1-custom.1
+          api() {
+            curl -sS --max-time 20 -H "Authorization: Bearer $TOKEN" \
+              -H 'Accept: application/vnd.github+json' "$@"
+          }
+          require_public() {
+            api --fail "$package" | jq -e '
+              .owner.login == "edoko" and .package_type == "container" and
+              .name == "tubearchivist" and .visibility == "public"' >/dev/null
+          }
+          require_public
+          id=$(api --fail "$package/versions?per_page=100" |
+            jq -er --arg d "$digest" --arg t "$tag" '
+              [.[] | select(.name == $d and .metadata.container.tags == [$t])] |
+              select(length == 1) | .[0].id')
+          [[ "$id" =~ ^[1-9][0-9]*$ ]]
+          version="$package/versions/$id"
+          api --fail "$version" | jq -e --arg d "$digest" --arg t "$tag" --argjson id "$id" '
+            .id == $id and .name == $d and .metadata.package_type == "container" and
+            .metadata.container.tags == [$t]' >/dev/null
+          require_public
+          status=$(api -X DELETE -o result.json -w '%{http_code}' "$version")
+          echo "Version deletion returned HTTP $status"
+          if [[ "$status" != 204 ]]; then
+            jq -r '.message' result.json
+            exit 1
+          fi
+          status=$(api -o /dev/null -w '%{http_code}' "$version")
+          echo "Version lookup after removal returned HTTP $status"
+          [[ "$status" == 404 ]]
